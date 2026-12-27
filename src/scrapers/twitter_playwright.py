@@ -8,7 +8,7 @@ import logging
 import os
 import random
 from datetime import datetime, timezone
-from html import unescape
+from html import escape, unescape
 from pathlib import Path
 from typing import List, Optional
 
@@ -80,6 +80,24 @@ def _load_valid_cookie_sets(
             continue
         valid_cookie_sets.append((cookie_index, cookies))
     return valid_cookie_sets
+
+
+def _full_text(tweet: dict) -> str:
+    """Return the whole post, since X shortens long posts and reposts in ``full_text``."""
+    legacy = tweet["legacy"]
+    text = legacy["full_text"]
+    try:
+        original = (legacy.get("retweeted_status_result") or {}).get("result") or {}
+        original = original.get("tweet") or original  # Posts with limited visibility are wrapped.
+        if ((original.get("legacy") or {}).get("full_text") or "").strip():
+            prefix, separator, _ = text.partition(": ")
+            if separator and prefix.startswith("RT @"):
+                return f"{prefix}: {_full_text(original)}"
+        note = ((tweet.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}
+        # Unlike full_text, notes are not HTML-escaped. Escape them so both decode the same way.
+        return escape((note.get("text") or "").strip(), quote=False) or text
+    except AttributeError:  # An unexpected shape must not lose this post or the ones after it.
+        return text
 
 
 class TwitterPlaywrightScraper(BaseScraper):
@@ -279,7 +297,7 @@ class TwitterPlaywrightScraper(BaseScraper):
                             ]
                             tweet = {
                                 "tweet_id": obj["rest_id"],
-                                "text": legacy.get("full_text", ""),
+                                "text": _full_text(obj),
                                 "datetime_raw": legacy.get("created_at", ""),
                                 "is_retweet": (
                                     "retweeted_status_result" in obj.get("core", {})
@@ -356,7 +374,8 @@ class TwitterPlaywrightScraper(BaseScraper):
             if body_text and any(k in body_text.lower() for k in ("log in", "sign up", "create account")):
                 logger.warning("  -> @%s page shows login gate — cookie may be invalid", username)
 
-            while (asyncio.get_event_loop().time() - start_time) < 60:
+            finished = False
+            while True:
                 if graphql_tweets:
                     result = []
                     seen = set()
@@ -379,6 +398,10 @@ class TwitterPlaywrightScraper(BaseScraper):
                     logger.info("  -> @%s: intercepted %d tweets but all outside time window", username, len(graphql_tweets))
                     return []
 
+                # Checked after the posts, so that those from the last scroll still count.
+                if finished or (asyncio.get_event_loop().time() - start_time) >= 60:
+                    break
+
                 # Check for error pages
                 body_text = await page.evaluate("document.body ? document.body.innerText : ''")
                 if body_text and any(
@@ -396,10 +419,9 @@ class TwitterPlaywrightScraper(BaseScraper):
                 at_bottom = await page.evaluate(
                     "window.innerHeight + window.scrollY >= document.body.scrollHeight"
                 )
-                if at_bottom and (asyncio.get_event_loop().time() - start_time) > 20:
-                    break
+                finished = at_bottom and (asyncio.get_event_loop().time() - start_time) > 20
 
-            if not graphql_tweets and not timeline_loaded:
+            if not timeline_loaded:
                 logger.warning("  -> @%s: no GraphQL data intercepted (cookie or page issue)", username)
                 return None
             return []

@@ -6,6 +6,7 @@ import os
 import pytest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from pydantic import ValidationError
@@ -317,13 +318,13 @@ class TestWebhookPreview:
         assert "<details>" not in preview["body"]
         del os.environ[_TEST_URL_ENV]
 
-    def test_build_preview_uses_request_body_override(self):
-        os.environ[_TEST_URL_ENV] = "https://example.com/webhook?token=secret"
+    def test_build_preview_overrides_body_and_content_type(self, monkeypatch):
+        monkeypatch.setenv(_TEST_URL_ENV, "https://example.com/webhook?token=secret")
         config = WebhookConfig(
             enabled=True,
             url_env=_TEST_URL_ENV,
             request_body={"content": "configured"},
-            headers="Authorization: Bearer secret\nX-Trace: ok",
+            headers="Authorization: Bearer secret\nX-Trace: ok\ncontent-type: text/plain",
         )
         notifier = WebhookNotifier(config)
 
@@ -336,10 +337,11 @@ class TestWebhookPreview:
         parsed = json.loads(preview["body"])
         assert parsed["content"] == "override"
         assert preview["url"] == _TEST_URL
-        assert preview["headers"]["Authorization"] == "<redacted>"
-        assert preview["headers"]["X-Trace"] == "ok"
-        assert preview["headers"]["Content-Type"] == "application/json"
-        del os.environ[_TEST_URL_ENV]
+        assert preview["headers"] == {
+            "Authorization": "<redacted>",
+            "X-Trace": "ok",
+            "Content-Type": "application/json",
+        }
 
 
 class TestCollapsibleLayoutOtherMessages:
@@ -494,30 +496,34 @@ class TestWebhookNotifier:
             assert result.status == WebhookDeliveryStatus.SKIPPED
             assert result.sent is False
 
-    def test_get_request_when_no_body(self):
-        os.environ[_TEST_URL_ENV] = "https://example.com/webhook?date=#{date}"
-        config = WebhookConfig(
-            enabled=True,
-            url_env=_TEST_URL_ENV,
-        )
-        notifier = WebhookNotifier(config)
+    def test_get_request_when_no_body(self, monkeypatch, webhook_dns):
+        monkeypatch.setenv(_TEST_URL_ENV, "https://example.com/#{date}?title=#{title}&url=#{item_url}")
+        notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV))
+        variables = {"date": "2026-04-24", "title": "R&D in C#", "item_url": "https://example.org/?a=1&b=2"}
+        requests = []
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "OK"
+        def handle(request):
+            requests.append(request)
+            return httpx.Response(204)
 
-        with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client_cls.return_value = mock_client
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        with patch("httpx.AsyncClient", return_value=client):
+            result = _run_async(notifier.notify(variables))
 
-            _run_async(notifier.notify({"date": "2026-04-24", "result": "success"}))
-            mock_client.get.assert_called_once()
-            call_url = mock_client.get.call_args[0][0]
-            assert "2026-04-24" in call_url
-        del os.environ[_TEST_URL_ENV]
+        assert result.sent
+        request, = requests
+        assert request.method == "GET" and not request.content
+        assert request.url.path == "/2026-04-24"
+        assert dict(request.url.params) == {"title": variables["title"], "url": variables["item_url"]}
+
+    def test_url_placeholder_values_are_encoded(self, monkeypatch):
+        monkeypatch.setenv(_TEST_URL_ENV, "https://example.com/#{date}?title=#{title}&text=#{summary?limit=20&split=---}&url=#{item_url}")
+        notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV))
+        title, summary = "R&D in C# and C++, 100% new", "# Today\n\nMore---dropped by the limit"
+        url, _, _ = notifier._render_request_components({"date": "2026-04-24", "title": title, "summary": summary})
+        assert urlsplit(url).path == "/2026-04-24"
+        assert parse_qs(urlsplit(url).query) == {"title": [title], "text": ["# Today\n\nMore"]}
+        assert url.endswith("&url=#{item_url}")
 
     def test_post_request_with_json_body(self):
         os.environ[_TEST_URL_ENV] = _TEST_URL
@@ -1485,6 +1491,34 @@ def notify(monkeypatch):
         return result, str(notifier.console.print.call_args_list)
 
     return send
+
+
+def test_rate_limit_budget_is_shared_within_one_batch(monkeypatch):
+    monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+    config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV, delivery="summary_and_items")
+    notifier = WebhookNotifier(config, console=MagicMock())
+    limited = httpx.Response(429, headers={"Retry-After": "40"})
+    ok = httpx.Response(204)
+    sleep = AsyncMock()
+    monkeypatch.setattr("src.services.webhook.asyncio.sleep", sleep)
+    with patch("src.services.webhook.safe_request", side_effect=[limited, ok, limited, limited, ok]) as request:
+        results = _run_async(notifier.send_daily_summary(
+            "# News", [_make_item(title="A"), _make_item(title="B")], 2, "2026-04-24", "en", DailySummarizer()
+        ))
+        assert [r.status for r in results] == [
+            WebhookDeliveryStatus.SUCCESS, WebhookDeliveryStatus.HTTP_FAILURE, WebhookDeliveryStatus.SKIPPED,
+        ]
+        assert request.await_count == 3
+        sleep.assert_awaited_once_with(40)
+        assert _run_async(notifier.notify({})).sent  # A new delivery has a fresh budget.
+
+
+def test_rate_limit_retries_are_bounded_even_for_zero_delay(monkeypatch):
+    monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+    notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=MagicMock())
+    with patch("src.services.webhook.safe_request", return_value=httpx.Response(429, headers={"Retry-After": "0"})) as request:
+        assert _run_async(notifier.notify({})).status_code == 429
+        assert request.await_count == 4
 
 
 class TestHTTPStatusHandling:
