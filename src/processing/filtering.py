@@ -27,6 +27,7 @@ def apply_balanced_digest(
     items: list[ContentItem],
     digest: DigestConfig,
     *,
+    presorted: bool = False,
     warn: Callable[[str], None] | None = None,
 ) -> BalancedDigestResult:
     """Select in stable score order, respecting group quotas and the overall cap."""
@@ -45,8 +46,8 @@ def apply_balanced_digest(
     if warn is not None:
         for category in duplicate_categories:
             warn(
-                f"[yellow]Warning: category '{category}' is configured in multiple "
-                f"groups; using '{category_to_group[category]}'.[/yellow]"
+                f"Warning: category '{category}' is configured in multiple "
+                f"groups; using '{category_to_group[category]}'."
             )
 
     group_limits: dict[str, int | None] = {
@@ -55,7 +56,8 @@ def apply_balanced_digest(
     group_limits.setdefault(digest.default_group, digest.default_group_limit)
     group_counts: dict[str, int] = {}
     selected: list[ContentItem] = []
-    for item in sorted(items, key=score_of, reverse=True):
+    ranked = items if presorted else sorted(items, key=score_of, reverse=True)
+    for item in ranked:
         if digest.group_by == "profile":
             category = item.processing.classification.profile if item.processing else None
         else:

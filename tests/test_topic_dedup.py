@@ -2,6 +2,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from rich.console import Console
 import pytest
@@ -11,6 +12,7 @@ from src.ai.errors import AIProviderUnavailableError
 from src.models import (
     ClassificationResult,
     Comment,
+    Config,
     ContentAnalysis,
     ContentItem,
     ProcessingResult,
@@ -55,13 +57,17 @@ class FakeClient:
         return json.dumps(self.response)
 
 
+def make_orchestrator() -> HorizonOrchestrator:
+    config = Config.model_validate({
+        "ai": {"provider": "openai", "model": "test", "api_key_env": "TEST_API_KEY"},
+        "sources": {},
+    })
+    return HorizonOrchestrator(config, SimpleNamespace(), console=Console(record=True))
+
+
 def run_dedup(monkeypatch, items, response):  # type: ignore[no-untyped-def]
-    client = FakeClient(response)
-    monkeypatch.setattr(orchestrator_module, "create_ai_client", lambda config: client)
-    orchestrator = HorizonOrchestrator.__new__(HorizonOrchestrator)
-    orchestrator.config = SimpleNamespace(ai=None)
-    orchestrator.console = Console(record=True)
-    return asyncio.run(orchestrator.merge_topic_duplicates(items, log=False))
+    monkeypatch.setattr(orchestrator_module, "create_ai_client", lambda config: FakeClient(response))
+    return asyncio.run(make_orchestrator().merge_topic_duplicates(items, log=False))
 
 
 def test_primary_is_highest_score_regardless_of_model_order(monkeypatch) -> None:
@@ -69,6 +75,33 @@ def test_primary_is_highest_score_regardless_of_model_order(monkeypatch) -> None
     result = run_dedup(monkeypatch, items, {"duplicates": [[1, 0]]})
 
     assert [item.id for item in result] == ["high"]
+
+
+def test_brackets_in_merged_titles_are_printed_as_text(monkeypatch) -> None:
+    items = [make_item("high", 9.0), make_item("low", 8.0)]
+    items[0].title = "Next.js breaks [/app] routing"
+    items[1].title = "[p] Next.js routing [/docs]"
+    monkeypatch.setattr(
+        orchestrator_module, "create_ai_client", lambda config: FakeClient({"duplicates": [[0, 1]]})
+    )
+    orchestrator = make_orchestrator()
+
+    result = asyncio.run(orchestrator.merge_topic_duplicates(items))
+
+    assert result == [items[0]]
+    output = orchestrator.console.export_text()
+    assert "keep [0] Next.js breaks [/app] routing" in output
+    assert "drop [1] [p] Next.js routing [/docs]" in output
+
+
+def test_brackets_in_a_dedup_error_are_printed_as_text(monkeypatch) -> None:
+    client = SimpleNamespace(complete=AsyncMock(side_effect=ValueError("bad reply [/json]")))
+    monkeypatch.setattr(orchestrator_module, "create_ai_client", lambda config: client)
+    items = [make_item("a", 9.0), make_item("b", 8.0)]
+    orchestrator = make_orchestrator()
+
+    assert asyncio.run(orchestrator.merge_topic_duplicates(items)) == items
+    assert "bad reply [/json]" in orchestrator.console.export_text()
 
 
 def test_invalid_indices_are_ignored(monkeypatch) -> None:
@@ -278,12 +311,24 @@ def test_merging_the_same_duplicate_again_is_idempotent() -> None:
     assert primary.comments == [duplicate_comment]
 
 
+@pytest.mark.parametrize("response", [RuntimeError("timeout"), "invalid response"])
+def test_recoverable_dedup_failure_preserves_candidates(response) -> None:
+    orchestrator = make_orchestrator()
+    orchestrator.ai_client = AsyncMock()
+    orchestrator.ai_client.complete.side_effect = [response]
+    items = [make_item("one", 9), make_item("two", 8)]
+
+    result = asyncio.run(orchestrator.select_digest_items(items, log=False))
+
+    assert result.items == items
+    assert result.topic_dedup_removed == 0
+
+
 def test_account_failure_stops_dedup_instead_of_continuing_pipeline(monkeypatch):
     async def complete(**kwargs):
         raise AIProviderUnavailableError("ChatGPT plan usage limit reached")
 
     monkeypatch.setattr(orchestrator_module, "create_ai_client", lambda _: SimpleNamespace(complete=complete))
-    orchestrator = HorizonOrchestrator.__new__(HorizonOrchestrator)
-    orchestrator.config = SimpleNamespace(ai=None)
+    orchestrator = make_orchestrator()
     with pytest.raises(AIProviderUnavailableError):
         asyncio.run(orchestrator.merge_topic_duplicates([make_item("one", 9), make_item("two", 8)], log=False))

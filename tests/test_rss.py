@@ -68,6 +68,23 @@ def test_timezone_less_pubdate_is_treated_as_utc() -> None:
     )
 
 
+@pytest.mark.parametrize("body,content_type,status", [
+    ("<html><head><title>Just a moment...</title></head><body>403</body></html>", "text/html", "failure"),
+    ("", "text/html", "failure"),
+    ("", "application/xml", "failure"),
+    ('<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>t</title></feed>', "text/html", "empty"),
+], ids=["block_page", "empty_body", "empty_xml_body", "empty_feed_served_as_html"])
+def test_only_a_response_that_is_not_a_feed_is_a_failure(body, content_type, status) -> None:
+    client = _make_feed_client(body)
+    client.get.return_value.headers = {"content-type": content_type}
+    source = RSSSourceConfig(name="Test", url="https://example.com/feed.xml")
+
+    result = asyncio.run(RSSScraper([source], client).fetch(_SINCE))
+
+    assert result.status == status
+    assert bool(result.failures) == (status == "failure")
+
+
 def _make_registry(name: str, extractor):
     registry = MagicMock()
     registry.get.side_effect = lambda n: extractor if n == name else None
@@ -291,7 +308,8 @@ def test_unknown_extractor_name_ignored() -> None:
     assert items[0].content == "Short summary from feed."
 
 
-_FULL_CONTENT = "<p>The full article contains more detail than the short summary.</p>"
+_FULL_CONTENT = "<p>The <strong>full</strong> article about R&amp;D includes &lt;b&gt;.</p>"
+_FULL_TEXT = "The full article about R&D includes <b>."
 _FULL_RSS_FEED = _FEED.replace(
     '<rss version="2.0">',
     '<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">',
@@ -400,7 +418,19 @@ def test_full_feed_content_is_not_hidden_by_summary(feed) -> None:
 
     assert result.status == "success"
     assert len(result.items) == 1
-    assert result.items[0].content == _FULL_CONTENT
+    assert result.items[0].content == _FULL_TEXT
+
+
+def test_atom_decodes_html_title_but_preserves_plain_content():
+    literal = "Use <b> and &amp; literally in this code example."
+    feed = _FULL_ATOM_FEED.replace(
+        "<title>Item 1</title>", '<title type="html">R&amp;amp;D &lt;b&gt;news&lt;/b&gt;</title>'
+    ).replace('<content type="html">', '<content type="text">').replace(_FULL_CONTENT, literal)
+    source = RSSSourceConfig(name="Test", url="https://example.com/feed.xml")
+    result = asyncio.run(RSSScraper([source], _make_feed_client(feed)).fetch(_SINCE))
+    [item] = result.items
+    assert item.title == "R&D news"
+    assert item.content == literal
 
 
 def test_atom_parameterized_xhtml_content_is_not_hidden_by_summary() -> None:
@@ -429,7 +459,7 @@ def test_atom_parameterized_xhtml_content_is_not_hidden_by_summary() -> None:
 
     assert result.status == "success"
     assert len(result.items) == 1
-    assert result.items[0].content == _FULL_CONTENT
+    assert result.items[0].content == _FULL_TEXT
 
 
 def test_atom_inline_png_content_does_not_hide_summary() -> None:
@@ -481,13 +511,16 @@ def test_atom_inline_png_content_does_not_hide_summary() -> None:
     ({"description": "Description only"}, "Description only"),
     ({"content": [{}]}, ""),
     ({"content": 42, "summary": "Fallback summary"}, "Fallback summary"),
+    ({"content": [{"type": "text/html", "value": "<a href='https://example.com'>Go</a>"}],
+      "summary": "A useful summary"}, "A useful summary"),
+    ({"content": [{"type": "text/markdown", "value": "Example: `<b>` &amp;"}]}, "Example: `<b>` &amp;"),
     ({"content": [{"value": "  <p>" + "article " * 3000 + "</p>\n"}],
       "summary": "Teaser"}, "  <p>" + "article " * 3000 + "</p>\n"),
 ], ids=[
     "content_wins_tie", "longer_summary", "later_content", "first_content_wins_tie",
     "blank_summary", "nonstring_summary", "malformed_alternatives", "nonstring_values",
     "blank_candidates", "missing_candidates", "description_only", "missing_value",
-    "malformed_content_container", "preserve_representation",
+    "malformed_content_container", "ignore_markup_length", "literal_markdown", "preserve_representation",
 ])
 def test_content_selection_candidates(fields, expected) -> None:
     scraper = RSSScraper([], _make_feed_client(_FEED))
@@ -523,7 +556,7 @@ def test_content_selection_respects_media_type(media_type, is_text) -> None:
     assert scraper._extract_content(entry) == ("Full article" if is_text else "Summary")
 
 
-@pytest.mark.parametrize("extracted", ["Extractor text", None], ids=["override", "fallback"])
+@pytest.mark.parametrize("extracted", ["Markdown: `<p>` &amp;", None], ids=["override", "fallback"])
 def test_extractor_still_overrides_longest_feed_content(extracted) -> None:
     client = _make_feed_client(_FULL_RSS_FEED)
     extractor = AsyncMock()
@@ -536,7 +569,7 @@ def test_extractor_still_overrides_longest_feed_content(extracted) -> None:
     result = asyncio.run(scraper.fetch(_SINCE))
 
     assert result.status == "success"
-    assert result.items[0].content == (extracted if extracted is not None else _FULL_CONTENT)
+    assert result.items[0].content == (extracted if extracted is not None else _FULL_TEXT)
     extractor.extract.assert_awaited_once_with("https://example.com/item-1", client)
 
 

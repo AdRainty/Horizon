@@ -16,6 +16,7 @@ class SourceType(str, Enum):
     REDDIT = "reddit"
     TELEGRAM = "telegram"
     TWITTER = "twitter"
+    BLUESKY = "bluesky"
     OPENBB = "openbb"
     # Retired: OSS Insight shut down on 2026-12-04. Kept so previously stored
     # items with source_type="ossinsight" still deserialize.
@@ -39,6 +40,7 @@ SOURCE_REGISTRY = {
     SourceType.REDDIT.value: SourceDefinition("reddit", item_fields=("subreddits", "users")),
     SourceType.TELEGRAM.value: SourceDefinition("telegram", item_fields=("channels",)),
     SourceType.TWITTER.value: SourceDefinition("twitter", item_fields=("users", "keywords")),
+    SourceType.BLUESKY.value: SourceDefinition("bluesky", item_fields=("users", "keywords")),
     SourceType.OPENBB.value: SourceDefinition("openbb", item_fields=("watchlists",)),
     SourceType.GDELT.value: SourceDefinition("gdelt"),
     SourceType.GOOGLE_NEWS.value: SourceDefinition("google_news"),
@@ -49,6 +51,13 @@ SOURCE_REGISTRY = {
 RETIRED_SOURCE_TYPES = frozenset({SourceType.OSSINSIGHT.value})
 
 ProfileRoute = Optional[Union[str, List[str]]]
+
+
+def profile_route_key(profile: ProfileRoute) -> str | tuple[str, ...]:
+    """Keep distinct editorial routes separate when deduplicating items."""
+    if isinstance(profile, list):
+        return tuple(name.strip() for name in profile)
+    return (profile or "auto").strip() or "auto"
 
 
 class ClassificationResult(BaseModel):
@@ -321,20 +330,32 @@ def configured_models(ai: AIConfig | AIModelList) -> List[AIModelConfig]:
 class GitHubSourceConfig(BaseModel):
     """GitHub source configuration."""
 
-    type: str  # "user_events", "repo_releases", etc.
+    type: str  # "user_events", "repo_releases", "trending", etc.
     username: Optional[str] = None
     owner: Optional[str] = None
     repo: Optional[str] = None
+    since: Optional[str] = None  # trending chart: "daily" (default), "weekly", "monthly"
+    language: Optional[str] = None  # trending: programming language filter
+    spoken_language: Optional[str] = None  # trending: mapped to spoken_language_code
     enabled: bool = True
     category: Optional[str] = None
     profile: ProfileRoute = None
+
+    def trending_filters(self) -> tuple[str, str, str]:
+        """Return the effective chart filters for both fetching and deduplication."""
+        period = (self.since or "").strip().lower()
+        if period not in {"daily", "weekly", "monthly"}:
+            period = "daily"
+        language = (self.language or "").strip().lower().replace(" ", "-")
+        spoken = (self.spoken_language or "").strip().lower()
+        return period, language, spoken
 
 
 class HackerNewsConfig(BaseModel):
     """Hacker News configuration."""
 
     enabled: bool = True
-    fetch_top_stories: int = 30
+    fetch_top_stories: int = Field(default=30, ge=0)
     min_score: int = 100
     category: Optional[str] = None
     profile: ProfileRoute = None
@@ -432,7 +453,7 @@ class TelegramChannelConfig(BaseModel):
 
     channel: str  # channel username, e.g. "zaihuapd"
     enabled: bool = True
-    fetch_limit: int = 20
+    fetch_limit: int = Field(default=20, gt=0)
     category: Optional[str] = None
     profile: ProfileRoute = None
 
@@ -442,6 +463,50 @@ class TelegramConfig(BaseModel):
 
     enabled: bool = True
     channels: List[TelegramChannelConfig] = Field(default_factory=list)
+
+
+class BlueskyUserConfig(BaseModel):
+    """Configuration for monitoring a Bluesky account's public posts."""
+
+    handle: str
+    enabled: bool = True
+    fetch_limit: int = 30
+    min_likes: int = 0
+    exclude_replies: bool = True
+    exclude_reposts: bool = True
+    profile: ProfileRoute = None
+
+    @field_validator("handle")
+    @classmethod
+    def normalize_handle(cls, value: str) -> str:
+        return value.strip().lstrip("@")
+
+
+class BlueskyKeywordConfig(BaseModel):
+    """Configuration for a Bluesky public post search query."""
+
+    query: str
+    enabled: bool = True
+    fetch_limit: int = 30
+    min_likes: int = 0
+    lang: Optional[str] = None
+    sort: Literal["latest", "top"] = "latest"
+    profile: ProfileRoute = None
+
+
+class BlueskyConfig(BaseModel):
+    """Bluesky public AppView source configuration.
+
+    Uses the unauthenticated ATProto AppView HTTP API, so no session or
+    app password is required. Author feeds and keyword searches are
+    independent targets, deduplicated by AT URI within each profile route.
+    """
+
+    enabled: bool = False
+    api_base: str = "https://public.api.bsky.app"
+    users: List[BlueskyUserConfig] = Field(default_factory=list)
+    keywords: List[BlueskyKeywordConfig] = Field(default_factory=list)
+    profile: ProfileRoute = None
 
 
 class TwitterConfig(BaseModel):
@@ -455,7 +520,7 @@ class TwitterConfig(BaseModel):
     """
 
     enabled: bool = True
-    mode: str = "apify"  # "apify" or "playwright"
+    mode: Literal["apify", "playwright"] = "apify"
     users: List[str] = Field(default_factory=list)
     keywords: List[str] = Field(default_factory=list)
     fetch_limit: int = 10
@@ -576,10 +641,36 @@ class SourcesConfig(BaseModel):
     reddit: RedditConfig = Field(default_factory=RedditConfig)
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
     twitter: Optional[TwitterConfig] = None
+    bluesky: BlueskyConfig = Field(default_factory=BlueskyConfig)
     openbb: Optional[OpenBBConfig] = None
     ossinsight: OSSInsightConfig = Field(default_factory=OSSInsightConfig)
     gdelt: Optional[GDELTConfig] = None
     google_news: Optional[GoogleNewsConfig] = None
+
+    def enabled_target_counts(self) -> dict[str, int]:
+        """Count configured targets, not empty source sections or fetched stories."""
+        counts = {}
+        for name, definition in SOURCE_REGISTRY.items():
+            source = getattr(self, definition.config_field)
+            if definition.config_is_list:
+                count = sum(item.enabled for item in source)
+            elif source is None or not source.enabled:
+                continue
+            elif isinstance(source, TwitterConfig):
+                count = sum(bool(value.strip()) for value in (*source.users, *source.keywords))
+            elif isinstance(source, OpenBBConfig):
+                count = sum(w.enabled and bool(w.symbols) for w in source.watchlists)
+            elif isinstance(source, (GDELTConfig, GoogleNewsConfig)):
+                count = int(bool(source.query.strip()))
+            elif definition.item_fields:
+                count = sum(
+                    item.enabled for field in definition.item_fields for item in getattr(source, field)
+                )
+            else:
+                count = 1
+            if count:
+                counts[name] = count
+        return counts
 
 
 class WebhookConfig(BaseModel):
@@ -594,13 +685,16 @@ class WebhookConfig(BaseModel):
     headers: Optional[str] = None  # Custom headers, "Key: Value" per line
     delivery: Literal["summary", "summary_and_items"] = "summary"
     overview_position: Literal["first", "last"] = "first"
-    platform: Literal["generic", "feishu", "lark", "dingtalk", "slack", "discord"] = "generic"
+    platform: Literal["generic", "feishu", "lark", "dingtalk", "slack", "discord", "wecom"] = "generic"
     layout: Literal["markdown", "collapsible"] = "markdown"
     fallback_layout: Literal["markdown", "collapsible"] = (
         "markdown"  # Layout to use when the requested layout is unsupported
     )
     languages: Optional[List[str]] = (
         None  # Optional language filter for webhook delivery; defaults to all AI languages
+    )
+    published_url: Optional[str] = (
+        None  # Optional published digest URL template; #{date}, #{language} placeholders
     )
     enabled: bool = False
 
