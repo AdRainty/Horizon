@@ -78,6 +78,7 @@
 ## What's New
 
 <!-- whats-new:start -->
+- **[v2.1.0: Bluesky, GitHub Trending & WeCom Delivery](https://github.com/Thysrael/Horizon/releases/tag/v2.1.0)**
 - **[v2.0.0: Custom Profiles](https://github.com/Thysrael/Horizon/releases/tag/v2.0.0)**
 <!-- whats-new:end -->
 
@@ -126,6 +127,7 @@ Pin a profile to a source, pass a candidate list, or let AI choose automatically
 | **Telegram** | Public channel messages | — |
 | **Twitter / X** | User timelines (Apify or [Playwright](docs/twitter-cookies.md)); keyword searches (Apify only) | Top N replies (Apify only) |
 | **Bluesky** | Public user feeds and keyword search (no login) | — |
+| **Mastodon** | Public account feeds and hashtag timelines (no login) | — |
 | **GitHub** | User events, repo releases & Trending | — |
 | **OpenBB** | Financial company news by watchlist/provider | — |
 | **GDELT** | News matching a search query | — |

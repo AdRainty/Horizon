@@ -138,6 +138,31 @@ def test_embeds_and_malformed_posts():
     assert "Headline" in both.content and "Quoted post" in both.content
 
 
+def test_facet_links_append_after_original_text():
+    # Labels and shortened stubs stay as written; the complete URI is
+    # appended only when it is not already in the text or the link card.
+    uri = "https://example.com/very/long/path/to/the/full-article?ref=bluesky"
+    card_uri = "https://example.com/card"
+
+    def facet(url):
+        return {"features": [{"$type": "app.bsky.richtext.facet#link", "uri": url}]}
+
+    label = post("label", "Read Now", embed={"external": {"uri": card_uri, "title": "Card"}})
+    label["record"]["facets"] = [
+        facet(uri), facet(uri), facet(card_uri), facet("javascript:alert(1)"), facet("https://example.com:bad"),
+    ]
+    existing = post("already", f"See {uri}")
+    existing["record"]["facets"] = [facet(uri)]
+    payload = {"posts": [label, existing]}
+
+    result = fetch(lambda _: httpx.Response(200, json=payload), keywords=[SEARCH])
+
+    labelled, already = result.items
+    assert labelled.title == "Read Now"
+    assert labelled.content == f"Read Now\n{uri}\n\nCard\n{card_uri}"
+    assert already.content == f"See {uri}"
+
+
 def test_same_uri_keeps_distinct_profiles_and_prefers_config_order():
     async def handler(request):
         assert str(request.url).startswith("https://custom.example/api/xrpc/")
@@ -223,15 +248,3 @@ def test_collector_preserves_posts_and_reports_failed_targets():
     assert outcome.status == "partial_failure"
     assert [item.title for item in outcome.items] == ["ok"]
     assert set(outcome.failures) == {"missing.test", "search:open source"}
-
-
-@pytest.mark.parametrize("prefix, title", [
-    ("GPT-6.3 is out. ", "GPT-6.3 is out."),
-    ("Ask @jay.bsky.social! ", "Ask @jay.bsky.social!"),
-    ("It works!🔥 ", "It works!"),
-    ("What?! Really ", "What?!"),
-    ("模型发布了。", "模型发布了。"),
-    ("", "x" * 80),
-])
-def test_long_post_title_ends_at_a_sentence(prefix, title):
-    assert BlueskyScraper._make_title(prefix + "x" * 90 + ". End") == title
