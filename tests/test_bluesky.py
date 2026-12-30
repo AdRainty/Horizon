@@ -91,6 +91,18 @@ def test_author_feed_and_keyword_search():
     assert search.profile == "tech-news"
 
 
+@pytest.mark.parametrize("handle", ["handle.invalid", ""])
+def test_post_link_uses_did_when_author_has_no_resolvable_handle(handle):
+    author = {"did": "did:plc:jay", "handle": handle, "displayName": "Jay"}
+    payload = {"posts": [post("abc", author=author)]}
+    result = fetch(lambda _: httpx.Response(200, json=payload), keywords=[SEARCH])
+
+    item, = result.items
+    assert str(item.url) == "https://bsky.app/profile/did:plc:jay/post/abc"
+    assert item.metadata["handle"] == "did:plc:jay"
+    assert item.author == "Jay"
+
+
 @pytest.mark.parametrize("include", [False, True])
 def test_author_filters_and_limit(include):
     payload = feed(
@@ -195,6 +207,26 @@ def test_embeds_and_malformed_posts():
     assert "Headline" in both.content and "Quoted post" in both.content
 
 
+def test_image_descriptions_keep_posts_without_text():
+    images = {"images": [{"alt": "Chart: 3x faster"}, {"alt": ""}, {"alt": "Table of results"}]}
+    payload = {
+        "posts": [
+            post("images", "", embed=images),
+            post("video", "", embed={"alt": "Demo of the robot. " + "x" * 90}),
+            post("text", "Our results", embed={"record": {}, "media": images}),
+            post("quote", "", embed={"record": {"record": {"value": {"text": "Quoted post"}}}, "media": images}),
+            post("no-description", "", embed={"images": [{"alt": ""}]}),
+        ]
+    }
+    result = fetch(lambda _: httpx.Response(200, json=payload), keywords=[SEARCH])
+    assert [(item.title, item.content) for item in result.items] == [
+        ("Chart: 3x faster", "Chart: 3x faster\nTable of results"),
+        ("Demo of the robot.", "Demo of the robot. " + "x" * 90),
+        ("Our results", "Our results\n\nMedia description:\nChart: 3x faster\nTable of results"),
+        ("Quoted post", "Quoted post\n\nMedia description:\nChart: 3x faster\nTable of results"),
+    ]
+
+
 def test_facet_links_append_after_original_text():
     # Labels and shortened stubs stay as written; the complete URI is
     # appended only when it is not already in the text or the link card.
@@ -244,9 +276,7 @@ def test_same_uri_keeps_distinct_profiles_and_prefers_config_order():
 
 
 @pytest.mark.parametrize("header, waits", [("3", [3]), ("60", [60]), ("99999", [])])
-def test_rate_limit_retries_once_within_budget(monkeypatch, header, waits):
-    sleep = AsyncMock()
-    monkeypatch.setattr("src.scrapers.bluesky.asyncio.sleep", sleep)
+def test_rate_limit_retries_once_within_budget(scraper_sleep, header, waits):
     responses = iter(
         [
             httpx.Response(429, headers={"Retry-After": header}),
@@ -254,7 +284,7 @@ def test_rate_limit_retries_once_within_budget(monkeypatch, header, waits):
         ]
     )
     result = fetch(lambda _: next(responses), users=[USER])
-    assert [call.args[0] for call in sleep.await_args_list] == waits
+    assert [call.args[0] for call in scraper_sleep.await_args_list] == waits
     assert result.status == ("success" if waits else "failure")
 
 

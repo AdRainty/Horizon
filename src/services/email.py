@@ -4,7 +4,6 @@ import email
 import html
 import imaplib
 import logging
-import os
 import re
 import smtplib
 import ssl
@@ -21,6 +20,7 @@ except ImportError:
 
 from rich.console import Console
 
+from ..common.environment import getenv
 from ..ai.localization import is_rtl
 from ..ai.markdown_utils import MARKDOWN_BACKSLASH_RE, clean_app_summary_markdown
 from ..models import EmailConfig
@@ -114,7 +114,7 @@ class EmailManager:
 
     def __init__(self, config: EmailConfig, console=None):
         self.config = config
-        self.pwd = os.getenv(self.config.password_env)
+        self.pwd = getenv(self.config.password_env)
         self.console = console if console is not None else Console(stderr=True)
 
         if not self.pwd and self.config.enabled:
@@ -222,8 +222,10 @@ class EmailManager:
         if not self.config.enabled or not subscribers:
             return 0
 
-        cleaned_summary = clean_app_summary_markdown(summary_md)
-        safe_summary = _prepare_email_markdown(cleaned_summary)
+        plain_summary = clean_app_summary_markdown(summary_md)
+        safe_summary = _prepare_email_markdown(
+            clean_app_summary_markdown(summary_md, html_entities=True)
+        )
         html_content = (
             _render_email_markdown(safe_summary)
             if markdown
@@ -282,7 +284,7 @@ class EmailManager:
                     )
                     msg["To"] = subscriber
 
-                    text_part = MIMEText(cleaned_summary, "plain")
+                    text_part = MIMEText(plain_summary, "plain")
                     html_part = MIMEText(html_body, "html")
 
                     msg.attach(text_part)

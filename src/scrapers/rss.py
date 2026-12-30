@@ -1,21 +1,19 @@
 """RSS feed scraper implementation."""
 
 import asyncio
-import calendar
 import hashlib
 import io
 import logging
-import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import List, Optional
-from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 import feedparser
 
 from .base import URL_IS_FALLBACK_KEY, BaseScraper, FetchResult
-from .feed import validate_feed
+from .feed import parse_feed_date, validate_feed
+from ..common.environment import getenv
 from .. import __version__
 from ..common.html import feed_field, feed_text
 from ..common.retry import retry_after_seconds
@@ -41,7 +39,7 @@ def _expand_feed_url(source: RSSSourceConfig) -> str:
     """Expand ``${VAR}`` environment placeholders in a configured RSS feed URL."""
     return re.sub(
         r"\$\{(\w+)\}",
-        lambda m: os.environ.get(m.group(1), m.group(0)).strip(),
+        lambda m: getenv(m.group(1), m.group(0)).strip(),
         str(source.url),
     )
 
@@ -222,20 +220,20 @@ class RSSScraper(BaseScraper):
         pairs = zip(feed.entries, link_entries, strict=True)
         for ordinal, (entry, link_entry) in enumerate(pairs, start=1):
             try:
-                published_at = self._parse_date(entry)
+                published_at = parse_feed_date(entry)
                 if not published_at or published_at < since:
                     continue
 
-                entry_id = entry.get("id", entry.get("link", ""))
-                if not str(entry_id).strip():
-                    # No guid and no link: use title and date so such entries
-                    # do not all share one ID.
-                    entry_id = f"{entry.get('title', '')}\n{published_at.isoformat()}"
-                entry_hash = hashlib.sha256(str(entry_id).encode("utf-8")).hexdigest()[:16]
                 raw_link = entry.get("link")
                 link_missing = raw_link is None or (
                     isinstance(raw_link, str) and not raw_link.strip()
                 )
+                entry_id = entry.get("id")
+                if entry_id is None or not str(entry_id).strip():
+                    # Treat a blank guid like an absent one: prefer the article link.
+                    entry_id = (f"{entry.get('title', '')}\n{published_at.isoformat()}"
+                                if link_missing else raw_link)
+                entry_hash = hashlib.sha256(str(entry_id).encode("utf-8")).hexdigest()[:16]
                 if link_missing:
                     item_url = safe_feed_url
                 else:
@@ -282,35 +280,6 @@ class RSSScraper(BaseScraper):
         # A feed with only rejected entries is not a successful empty response.
         result.successful = int(bool(result.items) or not result.failures)
         return result
-
-    def _parse_date(self, entry: dict) -> datetime:
-        """Parse publication date from feed entry.
-
-        Args:
-            entry: Feed entry data
-
-        Returns:
-            datetime: Parsed publication date or None
-        """
-        # Try different date fields
-        for field in ["published", "updated", "created"]:
-            if field in entry:
-                try:
-                    # Try parsing structured time first
-                    if f"{field}_parsed" in entry and entry[f"{field}_parsed"]:
-                        return datetime.fromtimestamp(
-                            calendar.timegm(entry[f"{field}_parsed"]), tz=timezone.utc
-                        )
-                    # Fallback to string parsing
-                    date_str = entry[field]
-                    parsed_date = parsedate_to_datetime(date_str)
-                    if parsed_date.tzinfo is None:
-                        parsed_date = parsed_date.replace(tzinfo=timezone.utc)
-                    return parsed_date
-                except Exception:
-                    continue
-
-        return None
 
     def _extract_content(self, entry: dict) -> str:
         """Extract text content from feed entry.

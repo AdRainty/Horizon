@@ -8,6 +8,8 @@ from string import Formatter
 
 from opencc import OpenCC
 
+from ..models import locale_key
+
 
 _TRADITIONAL_TO_SIMPLIFIED = OpenCC("t2s")
 
@@ -16,12 +18,8 @@ _TRADITIONAL_TO_SIMPLIFIED = OpenCC("t2s")
 _LTR_ISOLATE, _AUTO_ISOLATE, _END_ISOLATE = "\u2066", "\u2068", "\u2069"
 # Isolation marks already in untrusted text would close or unbalance ours.
 _ISOLATE_MARKS = dict.fromkeys(range(0x2066, 0x206A))
-_PARAGRAPH_BREAK = re.compile(r"(\n\s*\n)")
-
-
-def locale_key(language: str) -> str:
-    """Normalize lookup keys without changing configured output filenames."""
-    return language.replace("_", "-").casefold()
+# Unicode bidi paragraphs end at a single separator, even without a blank line.
+_PARAGRAPH_BREAK = re.compile(r"([\r\n\x1c-\x1e\x85\u2029]+)")
 
 
 def _placeholders(template: str, label: str) -> set[str]:
@@ -45,6 +43,8 @@ def _load_locales(directory: Path) -> dict[str, dict]:
             raise ValueError(f"{path.name}: direction must be ltr or rtl")
         if not isinstance(locale.get("labels"), dict):
             raise ValueError(f"{path.name}: expected a labels object")
+        if not isinstance(locale.get("inherit_regions", False), bool):
+            raise ValueError(f"{path.name}: inherit_regions must be a boolean")
         locales[tag] = locale
     if "en" not in locales:
         raise ValueError("Missing English fallback locale en.json")
@@ -67,8 +67,15 @@ LABELS = {tag: locale["labels"] for tag, locale in _LOCALES.items()}
 
 
 def get_labels(language: str) -> dict[str, str]:
-    """Use English labels when there is no exact locale match."""
-    return LABELS.get(locale_key(language), LABELS["en"])
+    """Prefer exact locales, then supported regional fallbacks, then English."""
+    tag = locale_key(language)
+    if tag in LABELS:
+        return LABELS[tag]
+
+    base, _, region = tag.partition("-")
+    if re.fullmatch(r"[a-z]{2}|[0-9]{3}", region) and _LOCALES.get(base, {}).get("inherit_regions", False):
+        return LABELS[base]
+    return LABELS["en"]
 
 
 def is_rtl(language: str) -> bool:
@@ -77,7 +84,10 @@ def is_rtl(language: str) -> bool:
     if tag in _LOCALES:
         return _LOCALES[tag]["direction"] == "rtl"
     base, _, suffix = tag.partition("-")
-    if suffix.partition("-")[0] == "latn":
+    script = suffix.partition("-")[0]
+    if script in {"arab", "hebr"}:
+        return True
+    if script == "latn":
         return False
     if base in _LOCALES:
         return _LOCALES[base]["direction"] == "rtl"
